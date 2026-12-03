@@ -24,6 +24,7 @@ import org.creditto.core_banking.global.feign.ExchangeRateProvider;
 import org.creditto.core_banking.global.util.CacheKeyUtil;
 import org.creditto.core_banking.support.IntegrationTestSupport;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -45,6 +46,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -229,6 +231,50 @@ class AccountTotalBalanceCacheIntegrationTest extends IntegrationTestSupport {
         }
 
         // 커밋 후 첫 조회가 캐시든 DB든 송금 후 잔액이어야 함
+        assertThat(accountService.getTotalBalanceByUserId(userId).totalBalance())
+                .isEqualByComparingTo(balanceInDb(account));
+    }
+
+    /**
+     * 캐시 미스 조회가 DB에서 이전 잔액을 읽은 뒤 캐시에 저장하기 전에, 잔액 변경이 커밋되고 무효화가 끝나는 상황을 재현합니다.
+     *
+     * <p>무효화는 이미 끝났기 때문에, 늦게 도착한 조회가 이전 잔액을 저장하면 TTL(10분) 동안 이전 잔액이 반환됩니다.
+     * 커밋 이후 무효화만으로는 막을 수 없는 경합입니다.</p>
+     */
+    @Test
+    @Disabled("재현 확인 완료. 총 잔액 합산은 가벼운 쿼리라 캐시 이득에 비해 버전 비교 등 대응 복잡도가 커서, TTL(10분) 내 이전 잔액 노출을 감수함")
+    @DisplayName("DB 조회 후 캐시 저장 전에 잔액이 바뀌어도 이전 잔액이 캐시에 남지 않는다")
+    void invalidationDuringCacheMiss_doesNotLeaveStaleCache() throws Exception {
+        Account account = saveAccount(INITIAL_BALANCE);
+        String readerThreadName = "total-balance-reader";
+
+        CountDownLatch dbRead = new CountDownLatch(1);
+        CountDownLatch balanceChanged = new CountDownLatch(1);
+        AtomicInteger readerCalls = new AtomicInteger();
+        // 조회 스레드의 두 번째 opsForValue() 호출(= DB 합산 후 캐시 set 직전)에서 잔액 변경이 끝날 때까지 멈춤
+        // 첫 번째 호출은 캐시 get
+        willAnswer(invocation -> {
+            if (Thread.currentThread().getName().equals(readerThreadName) && readerCalls.incrementAndGet() == 2) {
+                dbRead.countDown();
+                balanceChanged.await(5, TimeUnit.SECONDS);
+            }
+            return invocation.callRealMethod();
+        }).given(redisTemplate).opsForValue();
+
+        ExecutorService executor = Executors.newSingleThreadExecutor(runnable -> new Thread(runnable, readerThreadName));
+        try {
+            Future<AccountSummaryRes> staleRead = executor.submit(() -> accountService.getTotalBalanceByUserId(userId));
+
+            assertThat(dbRead.await(10, TimeUnit.SECONDS)).isTrue();
+            accountService.processTransaction(account.getId(), TXN_AMOUNT, TxnType.DEPOSIT, null);
+            balanceChanged.countDown();
+
+            staleRead.get(10, TimeUnit.SECONDS);
+        } finally {
+            executor.shutdownNow();
+        }
+
+        // 늦게 끝난 조회 이후의 다음 조회는 입금 후 잔액이어야 함
         assertThat(accountService.getTotalBalanceByUserId(userId).totalBalance())
                 .isEqualByComparingTo(balanceInDb(account));
     }
