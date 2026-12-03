@@ -1,11 +1,13 @@
 package org.creditto.core_banking.domain.account.service;
 
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.creditto.core_banking.domain.account.dto.AccountCreateReq;
 import org.creditto.core_banking.domain.account.dto.AccountRes;
 import org.creditto.core_banking.domain.account.dto.AccountSummaryRes;
 import org.creditto.core_banking.domain.account.entity.Account;
 import org.creditto.core_banking.domain.account.entity.AccountState;
+import org.creditto.core_banking.domain.account.event.TotalBalanceChangedEvent;
 import org.creditto.core_banking.domain.account.repository.AccountRepository;
 import org.creditto.core_banking.domain.account.service.strategy.TransactionStrategy;
 import org.creditto.core_banking.domain.account.service.strategy.TransactionStrategyFactory;
@@ -13,6 +15,7 @@ import org.creditto.core_banking.domain.transaction.entity.TxnType;
 import org.creditto.core_banking.global.response.error.ErrorBaseCode;
 import org.creditto.core_banking.global.response.exception.CustomBaseException;
 import org.creditto.core_banking.global.util.CacheKeyUtil;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
@@ -22,6 +25,7 @@ import java.math.BigDecimal;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
+@Slf4j
 @Service
 @RequiredArgsConstructor
 @Transactional(readOnly = true)
@@ -33,6 +37,7 @@ public class AccountService {
     private final PasswordEncoder passwordEncoder;
     private final AccountLockService accountLockService;
     private final RedisTemplate<String, Object> redisTemplate;
+    private final ApplicationEventPublisher eventPublisher;
 
 
     /**
@@ -64,8 +69,8 @@ public class AccountService {
 
         Account savedAccount = accountRepository.save(account);
 
-        // 새 계좌 생성 시, 총 잔액 캐시 무효화
-        redisTemplate.delete(CacheKeyUtil.getTotalBalanceKey(userId));
+        // 새 계좌 생성 시, 커밋 이후 총 잔액 캐시 무효화
+        eventPublisher.publishEvent(new TotalBalanceChangedEvent(userId));
 
         return AccountRes.from(savedAccount);
     }
@@ -84,6 +89,7 @@ public class AccountService {
 
     /**
      * 거래 유형(TxnType)에 따라 적절한 거래 전략 실행
+     * 거래가 성공하면 커밋 이후 해당 사용자의 총 잔액 캐시를 무효화
      * @param accountId 대상 계좌 ID
      * @param amount amount 거래 금액
      * @param txnType txnType 거래 유형
@@ -100,6 +106,9 @@ public class AccountService {
             Account account = accountRepository.findByIdForUpdate(accountId)
                     .orElseThrow(() -> new CustomBaseException(ErrorBaseCode.NOT_FOUND_ACCOUNT));
             strategy.execute(account, amount, typeId);
+
+            // 잔액이 바뀌었으므로 커밋 이후 총 잔액 캐시 무효화
+            eventPublisher.publishEvent(new TotalBalanceChangedEvent(account.getUserId()));
         });
     }
 
@@ -133,20 +142,29 @@ public class AccountService {
     /**
      * 사용자의 전체 계좌 수와 총 잔액을 조회합니다.
      * Redis에 캐시가 있으면 바로 반환하고, 없으면 DB에서 합산한 뒤 10분 동안 캐싱합니다.
+     * Redis 장애 시에는 캐시를 건너뛰고 DB 조회 결과로 응답합니다.
      *
      * @param userId 사용자 ID
      * @return 계좌 수와 총 잔액
      */
     public AccountSummaryRes getTotalBalanceByUserId(Long userId) {
         String key = CacheKeyUtil.getTotalBalanceKey(userId);
-        Object cachedValue = redisTemplate.opsForValue().get(key);
 
-        if (cachedValue instanceof AccountSummaryRes summary) {
-            return summary;
+        try {
+            if (redisTemplate.opsForValue().get(key) instanceof AccountSummaryRes cached) {
+                return cached;
+            }
+        } catch (RuntimeException e) {
+            log.warn("총 잔액 캐시 조회 실패, DB에서 조회합니다. userId={}, reason={}", userId, e.getMessage());
         }
 
         AccountSummaryRes summary = accountRepository.findAccountSummaryByUserId(userId);
-        redisTemplate.opsForValue().set(key, summary, 10, TimeUnit.MINUTES);
+
+        try {
+            redisTemplate.opsForValue().set(key, summary, 10, TimeUnit.MINUTES);
+        } catch (RuntimeException e) {
+            log.warn("총 잔액 캐시 저장 실패. userId={}, reason={}", userId, e.getMessage());
+        }
 
         return summary;
     }
