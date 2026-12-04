@@ -6,6 +6,7 @@ import jakarta.persistence.PersistenceContext;
 import lombok.RequiredArgsConstructor;
 import org.creditto.core_banking.common.vo.Money;
 import org.creditto.core_banking.domain.account.entity.Account;
+import org.creditto.core_banking.domain.account.event.TotalBalanceChangedEvent;
 import org.creditto.core_banking.domain.account.repository.AccountRepository;
 import org.creditto.core_banking.domain.account.service.AccountLockService;
 import org.creditto.core_banking.domain.exchange.dto.ExchangeReq;
@@ -30,8 +31,7 @@ import org.creditto.core_banking.domain.transaction.service.TransactionService;
 import org.creditto.core_banking.global.common.CurrencyCode;
 import org.creditto.core_banking.global.response.error.ErrorBaseCode;
 import org.creditto.core_banking.global.response.exception.CustomBaseException;
-import org.creditto.core_banking.global.util.CacheKeyUtil;
-import org.springframework.data.redis.core.RedisTemplate;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -59,7 +59,7 @@ public class RemittanceProcessorService {
     private final RemittanceFeeService remittanceFeeService;
     private final AccountLockService accountLockService;
     private final TransactionTemplate transactionTemplate;
-    private final RedisTemplate<String, Object> redisTemplate;
+    private final ApplicationEventPublisher eventPublisher;
 
     @PersistenceContext
     private EntityManager entityManager;
@@ -173,8 +173,8 @@ public class RemittanceProcessorService {
 
         accountRepository.save(lockedAccount);
 
-        // 총 잔액 캐시 무효화
-        redisTemplate.delete(CacheKeyUtil.getTotalBalanceKey(userId));
+        // 커밋 이후 총 잔액 캐시 무효화 (커밋 전에 지우면 그 사이 조회가 이전 잔액을 다시 캐싱할 수 있음)
+        eventPublisher.publishEvent(new TotalBalanceChangedEvent(userId));
 
         if (scheduled) {
             regularRemittance.markExecuted(command.startDate());
